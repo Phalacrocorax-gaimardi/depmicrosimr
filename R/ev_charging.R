@@ -385,8 +385,7 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' \strong{EVs.} If \code{agents} has an \code{ev} column, EV owners also charge. EV charging is fully
 #' flexible while the vehicle is at home (see \code{ev_charge_optimal()}), with no natural profile and
 #' no behavioural penalty. EV owners on a flat tariff charge on arrival. Each household's total import
-#' is limited by the \code{mic} parameter: the EV is optimised after the non-EV load and can use only
-#' the remaining capacity.\cr
+#' is limited by the \code{mic} parameter, and the non-EV shift and EV charging are optimised jointly by \code{get_flex2()}.\cr
 #' \cr
 #' Only households on "tou", "tou_old" or "dynamic" plans respond. Flat-tariff load is fixed, so if
 #' that load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
@@ -400,34 +399,49 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' @param d_max_per_hh network capacity per simulated household (kW). The aggregate cap is
 #'   \code{d_max_per_hh * nrow(agents)}, so results do not depend on the sample size.
 #' @param n_iter maximum number of dual iterations
-#' @param step dual step size (dimensionless, relative to the mean absolute price)
+#' @param step (method "dual" only) initial dual step size (dimensionless, relative to the mean absolute price). The step at iteration k is \code{step/sqrt(k)}.
 #' @param tol relative tolerance on the capacity violation
 #' @param mu_start optional starting multiplier (e.g. last year's), a vector with one value per hour
 #' @param ev_e0_frac starting (and end-of-week) state of charge as a fraction of battery capacity
+#' @param method \code{"joint"} (default) or \code{"dual"}.\cr
+#'   \code{"joint"} is a hybrid that is exact for EV charging and needs no iteration. Each price-responsive household first shifts its non-EV load with
+#'   \code{get_flex()} (ignoring the cap, once). Then, for each week (the EV state of charge is reset every block), the EV charging of \emph{all} responsive EV
+#'   households is solved together as one linear programme (\pkg{highs}): minimise the energy bill plus a penalty on unserved energy, subject to
+#'   state-of-charge dynamics, charger, battery and availability limits, the household import limit, and the single coupling constraint
+#'   (total load \eqn{\le D_{max}}). Weeks in which the cap does not bind are not re-solved. The non-EV load does not respond to the cap, and the
+#'   multiplier \eqn{\mu_t} is the dual of the cap constraint (a diagnostic, never billed). Unserved energy (if the cap is too tight to charge) is reported
+#'   in \code{diagnostics}. If the non-EV load alone exceeds the cap in some hours that cannot be corrected and a warning is given.\cr
+#'   \code{"dual"} is the multiplier (subgradient) iteration described above, which can converge very slowly because EV responses are close to on/off.
+#' @param price_noise (method "joint") relative size of a tiny fixed, household-specific perturbation of the prices that breaks ties between households
+#'   (default 1e-3). It decides which household is curtailed in a congested hour, and is negligible for totals.
+#' @param ev_eps_rel EV charging regularisation passed to \code{get_flex2()} (default 0.02). Larger values (e.g. 0.2) make EV charging spread over
+#'   near-cheapest hours, which makes the dual iteration converge much faster.
 #' @param use_parallel use \code{parallel::mclapply} (macOS/Linux)
 #' @param n_cores number of cores
 #' @param quiet if FALSE print the iteration history
 #'
 #' @returns a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in kW,
 #'   cap and multiplier mu; "natural" has no price response and EVs charging on arrival), and
-#'   \code{diagnostics}
+#'   \code{diagnostics}. The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
+#'   iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;
+#'   \code{diagnostics$returned} says which. A warning is given if the cap is not met.
 #' @export
 #'
 #' @examples
 #' #prices_scen <- set_prices(sD)
 #' #homogeneoous agents
 #' agents <- data.frame(kWh = rep(4200, 50), tariff_plan = "dynamic", phi = 0.4, gamma = 5,
-#'                     eta = 0.3, tau = 48, natural_profile = "LP1", ev = rep(c(TRUE, FALSE), 25),
-#'                     ev_kWh = 2500, ev_charger_kw = 7, ev_battery_kwh = 60, ev_arr = 18, ev_dep = 7,
+#'                     eta = 0.3, tau = 48, natural_profile = "LP1", has_ev = rep(c(TRUE, FALSE), 25),
+#'                     ev_kwh = 2500, ev_charger_kw = 7, ev_battery_kwh = 60, ev_arr = 18, ev_dep = 7,
 #'                     ev_wkend_home = FALSE)
 #' #res <- get_capped_profiles(2026, agents, prices_scen, d_max_per_hh = 1.5, use_parallel = FALSE, quiet = FALSE)
 get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
                                 n_iter = 40, step = 0.5, tol = 1e-3, mu_start = NULL,
-                                ev_e0_frac = 0.8, use_parallel = TRUE,
+                                ev_e0_frac = 0.8, ev_eps_rel = 0.02, method = "joint", price_noise = 1e-3, use_parallel = TRUE,
                                 n_cores = max(1, parallel::detectCores() - 1),
                                 quiet = TRUE) {
 
-  stopifnot(length(d_max_per_hh) == 1, d_max_per_hh > 0)
+  stopifnot(length(d_max_per_hh) == 1, d_max_per_hh > 0, method %in% c("joint", "dual"))
   agents <- as.data.frame(agents)
   n <- nrow(agents)
   stopifnot(n > 0, all(c("kWh", "tariff_plan", "phi", "gamma", "eta", "tau", "natural_profile") %in% names(agents)))
@@ -507,7 +521,7 @@ get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
     ev <- if (is_ev[i]) list(kwh = agents$ev_kwh[i], charger_kw = agents$ev_charger_kw[i],
                              battery_kwh = agents$ev_battery_kwh[i], arr = agents$ev_arr[i],
                              dep = agents$ev_dep[i], wkend_home = agents$ev_wkend_home[i],
-                             eta = agents$ev_eta[i], e0_frac = ev_e0_frac) else NULL
+                             eta = agents$ev_eta[i], e0_frac = ev_e0_frac, eps_rel = ev_eps_rel) else NULL
     res <- get_flex2(d, ev, phi = agents$phi[i], gamma = agents$gamma[i], eta = agents$eta[i],
                      tau = agents$tau[i])
     if (is_ev[i]) res$load_total else res$load_opt
@@ -523,24 +537,165 @@ get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
     fixed + Reduce(`+`, res)
   }
 
+  # =============================== joint (hybrid LP) ===============================
+  if (method == "joint") {
+    if (!requireNamespace("highs", quietly = TRUE))
+      stop("method = \"joint\" needs the 'highs' package: install.packages(\"highs\")")
+    Nr <- length(resp_idx)
+    lapply_h <- function(X, f) {
+      if (use_parallel && .Platform$OS.type != "windows") parallel::mclapply(X, f, mc.cores = n_cores, mc.preschedule = FALSE)
+      else lapply(X, f)
+    }
+
+    # 1. non-EV load of every responsive household: get_flex() at the true prices, ignoring the cap
+    nonev <- lapply_h(resp_idx, function(i) {
+      d <- data.frame(datetime = datetime, price = bases[[key[i]]]$price, load = load_nat(i))
+      get_flex(d, agents$phi[i], agents$gamma[i], agents$eta[i], agents$tau[i])$load_opt
+    })
+    bad <- vapply(nonev, function(r) !is.numeric(r) || length(r) != T_h, logical(1))
+    if (any(bad)) stop("household optimisation failed for ", sum(bad), " household(s)")
+    names(nonev) <- as.character(resp_idx)
+    base_resp <- Reduce(`+`, nonev)                          # total non-EV load of responsive households
+
+    # 2. EV charging: one LP over all responsive EV households per block (week)
+    ev_ids <- resp_idx[is_ev[resp_idx]]
+    m <- length(ev_ids)
+    D_nonev <- fixed + base_resp
+    unserved <- 0
+    mu <- rep(0, T_h)
+    Q_unc <- rep(0, T_h); Q_cap <- rep(0, T_h)
+
+    if (m > 0) {
+      eta_v <- agents$ev_eta[ev_ids]
+      batt  <- agents$ev_battery_kwh[ev_ids]
+      qmax  <- agents$ev_charger_kw[ev_ids]
+      e0v   <- unlist(ev_e0[ev_ids])
+      lam   <- 10 * max(abs(unlist(lapply(unique(key[ev_ids]), function(k) bases[[k]]$price)))) + 1
+
+      joint_block <- function(tt, Ccap) {      # tt: hours of the block, Ccap: capacity for EV charging (NULL = none)
+        Lb <- length(tt); nq <- m * Lb
+        q_idx <- function(a, t) (a - 1) * Lb + t
+        e_idx <- function(a, t) nq + (a - 1) * Lb + t
+        s_idx <- function(a) 2 * nq + a
+        g <- expand.grid(a = seq_len(m), t = seq_len(Lb))
+        soc_row <- function(a, t) Lb + (a - 1) * Lb + t
+        nvar <- 2 * nq + m
+        nrow_tot <- Lb + nq + m
+        ri <- c(g$t,                                  # coupling: sum_a q[a,t]
+                soc_row(g$a, g$t), soc_row(g$a, g$t), # SoC: +e[t], -eta*q[t]
+                soc_row(g$a[g$t > 1], g$t[g$t > 1]),  # SoC: -e[t-1]
+                Lb + nq + seq_len(m), Lb + nq + seq_len(m))  # end of block: e[Lb] + s >= e0
+        cj <- c(q_idx(g$a, g$t),
+                e_idx(g$a, g$t), q_idx(g$a, g$t),
+                e_idx(g$a[g$t > 1], g$t[g$t > 1] - 1),
+                e_idx(seq_len(m), Lb), s_idx(seq_len(m)))
+        cx <- c(rep(1, nrow(g)),
+                rep(1, nrow(g)), -eta_v[g$a],
+                rep(-1, sum(g$t > 1)),
+                rep(1, m), rep(1, m))
+        A <- Matrix::sparseMatrix(i = ri, j = cj, x = cx, dims = c(nrow_tot, nvar))
+
+        u_blk <- matrix(0, m, Lb); home_blk <- matrix(FALSE, m, Lb); price_blk <- matrix(0, m, Lb); nonev_blk <- matrix(0, m, Lb)
+        for (a in seq_len(m)) {
+          i <- ev_ids[a]
+          u_blk[a, ]     <- ev_u[[i]][tt]
+          home_blk[a, ]  <- ev_home[[i]][tt]
+          price_blk[a, ] <- bases[[key[i]]]$price[tt]
+          nonev_blk[a, ] <- nonev[[as.character(i)]][tt]
+        }
+        lhs <- rep(-Inf, nrow_tot); rhs <- rep(Inf, nrow_tot)
+        if (!is.null(Ccap)) rhs[seq_len(Lb)] <- Ccap
+        sr <- soc_row(g$a, g$t)
+        lhs[sr] <- rhs[sr] <- -u_blk[cbind(g$a, g$t)] + ifelse(g$t == 1, e0v[g$a], 0)
+        lhs[Lb + nq + seq_len(m)] <- e0v
+
+        lower <- rep(0, nvar); upper <- rep(Inf, nvar)
+        qub <- pmin(qmax, pmax(P_max - nonev_blk, 0)) * home_blk          # charger, availability, household import limit
+        upper[q_idx(g$a, g$t)] <- qub[cbind(g$a, g$t)]
+        upper[e_idx(g$a, g$t)] <- batt[g$a]
+        upper[e_idx(seq_len(m), Lb)] <- e0v                                # return to the starting charge at the end of the block
+
+        cost <- rep(0, nvar)
+        noise <- 1 + price_noise * sin(g$a * 12.9898 + g$t * 78.233)       # fixed tie-breaker, no RNG state used
+        cost[q_idx(g$a, g$t)] <- price_blk[cbind(g$a, g$t)] * noise
+        cost[s_idx(seq_len(m))] <- lam
+
+        res <- highs::highs_solve(L = cost, lower = lower, upper = upper, A = A, lhs = lhs, rhs = rhs)
+        if (!grepl("ptimal", paste(res$status_message, res$status)))
+          warning("get_capped_profiles: LP not solved to optimality (", res$status_message, ")")
+        x <- res$primal_solution
+        Q <- matrix(x[seq_len(nq)], m, Lb, byrow = TRUE)
+        mu_b <- if (!is.null(Ccap) && !is.null(res$dual_solution)) abs(res$dual_solution[seq_len(Lb)]) else rep(0, Lb)
+        list(q = colSums(Q), unserved = sum(x[2 * nq + seq_len(m)]), mu = mu_b)
+      }
+
+      do_block <- function(b) {
+        tt <- which(block == b)
+        unc <- joint_block(tt, NULL)                                       # price response only
+        tot <- D_nonev[tt] + unc$q
+        if (max(tot / cap - 1) <= tol) return(list(tt = tt, unc = unc$q, cap = unc$q, unserved = unc$unserved, mu = rep(0, length(tt))))
+        capd <- joint_block(tt, pmax(cap - D_nonev[tt], 0))                # cap binds in this block: re-solve
+        list(tt = tt, unc = unc$q, cap = capd$q, unserved = capd$unserved, mu = capd$mu)
+      }
+      out <- lapply_h(unique(block), do_block)
+      for (o in out) {
+        Q_unc[o$tt] <- o$unc; Q_cap[o$tt] <- o$cap; mu[o$tt] <- o$mu
+        unserved <- unserved + o$unserved
+      }
+    }
+
+    D_unc <- D_nonev + Q_unc
+    D <- D_nonev + Q_cap
+    viol <- D / cap - 1
+    converged <- max(viol) <= tol
+    if (!converged)
+      warning(sprintf("get_capped_profiles: cap not met (max violation %.3f): the load of flat-tariff households and the non-EV load of responsive households alone%s",
+                      max(viol), if (unserved > 0) sprintf(", and %.1f kWh of EV energy could not be delivered", unserved) else " exceeds the cap in some hours"))
+    if (unserved > 1e-6)
+      warning(sprintf("get_capped_profiles: %.1f kWh of EV charging could not be served within the cap", unserved))
+    return(list(profile = tibble::tibble(datetime = datetime, natural = natural,
+                                         unconstrained = D_unc, capped = D, cap = cap, mu = mu),
+                diagnostics = list(iterations = 0, converged = converged, returned = "joint", method = "joint",
+                                   max_violation = max(viol), binding_hours = sum(viol > -tol),
+                                   peak_unconstrained = max(D_unc), peak_capped = max(D), cap = cap,
+                                   unserved_kwh = unserved, responsive_share = Nr / n, ev_share = mean(is_ev))))
+  }
+
   mu <- if (is.null(mu_start)) rep(0, T_h) else mu_start
   stopifnot(length(mu) == T_h, all(mu >= 0))
 
   D_unc <- NULL
+  D_last <- NULL; D_best <- NULL; best_viol <- Inf
+  D_sum <- rep(0, T_h); n_avg <- 0
+  converged <- FALSE
   for (k in seq_len(n_iter)) {
     D <- total_response(mu)
     if (k == 1 && all(mu == 0)) D_unc <- D
     viol <- D / cap - 1
     if (!quiet) message(sprintf("iter %2d: max violation %.4f, binding hours %d, max mu %.4f",
                                 k, max(viol), sum(viol > tol), max(mu)))
-    if (max(viol) <= tol) break
-    mu <- pmax(0, mu + step * p_ref * viol)
+    D_last <- D
+    if (max(viol) < best_viol) { best_viol <- max(viol); D_best <- D }
+    if (k > n_iter %/% 2) { D_sum <- D_sum + D; n_avg <- n_avg + 1 }   # ergodic average of the second half
+    if (max(viol) <= tol) { converged <- TRUE; break }
+    mu <- pmax(0, mu + step / sqrt(k) * p_ref * viol)                   # diminishing step
   }
   if (is.null(D_unc)) D_unc <- total_response(rep(0, T_h))
 
+  # the iteration can oscillate: return the candidate with the smallest violation
+  cands <- list(last = D_last, best = D_best)
+  if (n_avg > 0) cands$average <- D_sum / n_avg
+  viols <- vapply(cands, function(x) max(x / cap - 1), numeric(1))
+  returned <- names(which.min(viols))
+  D <- cands[[returned]]
+  converged <- converged || max(D / cap - 1) <= tol
+  if (!converged)
+    warning(sprintf("get_capped_profiles: cap not met after %d iterations (max violation %.3f, returned '%s'); try more iterations, a larger ev_eps_rel, or a lower step",
+                    k, max(D / cap - 1), returned))
+
   list(profile = tibble::tibble(datetime = datetime, natural = natural,
                                 unconstrained = D_unc, capped = D, cap = cap, mu = mu),
-       diagnostics = list(iterations = k, max_violation = max(D / cap - 1),
+       diagnostics = list(iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
                           binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = max(D_unc),
                           peak_capped = max(D), cap = cap,
                           responsive_share = length(resp_idx) / n, ev_share = mean(is_ev)))

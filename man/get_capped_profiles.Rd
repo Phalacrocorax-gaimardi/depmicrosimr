@@ -14,6 +14,9 @@ get_capped_profiles(
   tol = 0.001,
   mu_start = NULL,
   ev_e0_frac = 0.8,
+  ev_eps_rel = 0.02,
+  method = "joint",
+  price_noise = 0.001,
   use_parallel = TRUE,
   n_cores = max(1, parallel::detectCores() - 1),
   quiet = TRUE
@@ -33,13 +36,29 @@ ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (
 
 \item{n_iter}{maximum number of dual iterations}
 
-\item{step}{dual step size (dimensionless, relative to the mean absolute price)}
+\item{step}{(method "dual" only) initial dual step size (dimensionless, relative to the mean absolute price). The step at iteration k is \code{step/sqrt(k)}.}
 
 \item{tol}{relative tolerance on the capacity violation}
 
 \item{mu_start}{optional starting multiplier (e.g. last year's), a vector with one value per hour}
 
 \item{ev_e0_frac}{starting (and end-of-week) state of charge as a fraction of battery capacity}
+
+\item{ev_eps_rel}{EV charging regularisation passed to \code{get_flex2()} (default 0.02). Larger values (e.g. 0.2) make EV charging spread over
+near-cheapest hours, which makes the dual iteration converge much faster.}
+
+\item{method}{\code{"joint"} (default) or \code{"dual"}.\cr
+\code{"joint"} is a hybrid that is exact for EV charging and needs no iteration. Each price-responsive household first shifts its non-EV load with
+\code{get_flex()} (ignoring the cap, once). Then, for each week (the EV state of charge is reset every block), the EV charging of \emph{all} responsive EV
+households is solved together as one linear programme (\pkg{highs}): minimise the energy bill plus a penalty on unserved energy, subject to
+state-of-charge dynamics, charger, battery and availability limits, the household import limit, and the single coupling constraint
+(total load \eqn{\le D_{max}}). Weeks in which the cap does not bind are not re-solved. The non-EV load does not respond to the cap, and the
+multiplier \eqn{\mu_t} is the dual of the cap constraint (a diagnostic, never billed). Unserved energy (if the cap is too tight to charge) is reported
+in \code{diagnostics}. If the non-EV load alone exceeds the cap in some hours that cannot be corrected and a warning is given.\cr
+\code{"dual"} is the multiplier (subgradient) iteration described above, which can converge very slowly because EV responses are close to on/off.}
+
+\item{price_noise}{(method "joint") relative size of a tiny fixed, household-specific perturbation of the prices that breaks ties between households
+(default 1e-3). It decides which household is curtailed in a congested hour, and is negligible for totals.}
 
 \item{use_parallel}{use \code{parallel::mclapply} (macOS/Linux)}
 
@@ -50,7 +69,9 @@ ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (
 \value{
 a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in kW,
 cap and multiplier mu; "natural" has no price response and EVs charging on arrival), and
-\code{diagnostics}
+\code{diagnostics}. The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
+iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;
+\code{diagnostics$returned} says which. A warning is given if the cap is not met.
 }
 \description{
 Hourly aggregate residential load when the sum over all simulated households is constrained by
@@ -72,8 +93,7 @@ returned only as a diagnostic of where and how strongly the cap binds.\cr
 \strong{EVs.} If \code{agents} has an \code{ev} column, EV owners also charge. EV charging is fully
 flexible while the vehicle is at home (see \code{ev_charge_optimal()}), with no natural profile and
 no behavioural penalty. EV owners on a flat tariff charge on arrival. Each household's total import
-is limited by the \code{mic} parameter: the EV is optimised after the non-EV load and can use only
-the remaining capacity.\cr
+is limited by the \code{mic} parameter, and the non-EV shift and EV charging are optimised jointly by \code{get_flex2()}.\cr
 \cr
 Only households on "tou", "tou_old" or "dynamic" plans respond. Flat-tariff load is fixed, so if
 that load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
@@ -83,8 +103,8 @@ residual violation is reported in \code{diagnostics}.
 #prices_scen <- set_prices(sD)
 #homogeneoous agents
 agents <- data.frame(kWh = rep(4200, 50), tariff_plan = "dynamic", phi = 0.4, gamma = 5,
-                    eta = 0.3, tau = 48, natural_profile = "LP1", ev = rep(c(TRUE, FALSE), 25),
-                    ev_kWh = 2500, ev_charger_kw = 7, ev_battery_kwh = 60, ev_arr = 18, ev_dep = 7,
+                    eta = 0.3, tau = 48, natural_profile = "LP1", has_ev = rep(c(TRUE, FALSE), 25),
+                    ev_kwh = 2500, ev_charger_kw = 7, ev_battery_kwh = 60, ev_arr = 18, ev_dep = 7,
                     ev_wkend_home = FALSE)
 #res <- get_capped_profiles(2026, agents, prices_scen, d_max_per_hh = 1.5, use_parallel = FALSE, quiet = FALSE)
 }

@@ -1,7 +1,7 @@
 Package: depmicrosimr
 Type: Package
 Title: Agent-based simulations of the uptake of dynamic electricity pricing tariffs by Irish households
-Version: 0.1.91
+Version: 0.1.92
 Authors@R: c(
     person(
       "Jack", "Reardon",
@@ -51,7 +51,8 @@ Suggests:
     kableExtra,
     knitr,
     ggplot,
-    rmarkdown
+    rmarkdown,
+    highs
 RoxygenNote: 7.3.1
 LazyDataCompression: xz
 Depends: 
