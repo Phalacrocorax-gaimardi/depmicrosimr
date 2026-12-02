@@ -296,16 +296,58 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
   is_start <- c(TRUE, block[-1] != block[-n])
   is_end   <- c(block[-1] != block[-n], TRUE)
 
+  eps <- eps_rel * max(mean(abs(price)), 1e-3) / ev$charger_kw
+  t_start <- proc.time()[["elapsed"]]
+
+  # ---- Stage 1 (exact decomposition) --------------------------------------------------------
+  # x and q are coupled ONLY by the import limit load + x + q <= P_max. Without it the joint
+  # problem separates exactly into (i) the non-EV get_flex() problem for x and (ii) a small EV
+  # charging QP for q. If the stage-1/2 solution respects the import limit it is optimal for
+  # the joint problem; otherwise the full joint QP below is solved, warm-started from it.
+  fl <- get_flex(demand %>% dplyr::select(datetime, price, load), phi, gamma, eta, tau, kernel, precision)
+  x1 <- fl$load_opt - load
+  t_flex <- proc.time()[["elapsed"]] - t_start
+
+  zero_nn <- Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(n, n))
+  I_n <- Matrix::Diagonal(n)
+  Z <- zero_nn
+  settings <- osqp::osqpSettings(eps_abs = precision, eps_rel = precision, verbose = FALSE, max_iter = 20000)
+
+  # EV-only QP in (q, e)
+  soc2 <- Matrix::sparseMatrix(
+    i = c(1:n, (1:n)[!is_start], 1:n),
+    j = c(n + 1:n, n + (1:n)[-n][!is_start[-1]], 1:n),
+    x = c(rep(1, n), rep(-1, sum(!is_start)), rep(-ev_eta, n)),
+    dims = c(n, 2 * n))
+  A2 <- rbind(cbind(I_n, Z), soc2, cbind(Z, I_n))
+  l2 <- c(rep(0, n), -u + e0 * is_start, ifelse(is_end, e0, 0))
+  u2 <- c(q_ub, -u + e0 * is_start, ifelse(is_end, e0, ev$battery_kwh))
+  P2 <- Matrix::bdiag(Matrix::Diagonal(n, eps), zero_nn)
+  res2 <- osqp::osqp(P = P2, q = c(price, rep(0, n)), A = A2, l = l2, u = u2, pars = settings)@Solve()
+  t_ev <- proc.time()[["elapsed"]] - t_start - t_flex
+
+  if (res2$info$status %in% c("solved", "solved inaccurate")) {
+    q1 <- pmin(pmax(res2$x[1:n], 0), q_ub)
+    if (max(load + x1 + q1 - P_max) <= 1e-3) {
+      demand$x <- x1
+      demand$load_opt <- load + x1
+      demand$baseload <- demand$phi_t * load
+      demand$ev_charge <- q1
+      demand$ev_soc <- res2$x[n + 1:n]
+      demand$load_total <- demand$load_opt + q1
+      out <- demand %>% dplyr::select(-hour, -f, -phi_t)
+      attr(out, "timing") <- c(flex = t_flex, ev = t_ev, joint = 0, decomposed = 1)
+      return(out)
+    }
+  }
+
+  # ---- Stage 2: full joint QP (import limit binds) -------------------------------------------
   # variables z = (x[1:n], q[1:n], e[1:n])
   ix <- 1:n; iq <- n + 1:n; ie <- 2 * n + 1:n
   P_x <- flex_penalty_matrix(n, sum(load), gamma, eta, tau, kernel)
-  eps <- eps_rel * max(mean(abs(price)), 1e-3) / ev$charger_kw
-  zero_nn <- Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(n, n))
   P <- Matrix::bdiag(P_x, Matrix::Diagonal(n, eps), zero_nn)
   qvec <- c(price, price, rep(0, n))
 
-  I_n <- Matrix::Diagonal(n)
-  Z <- zero_nn
   soc <- Matrix::sparseMatrix(
     i = c(1:n, (1:n)[!is_start], 1:n),
     j = c(ie, ie[-n][!is_start[-1]], iq),
@@ -333,9 +375,13 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
           ifelse(is_end, e0, ev$battery_kwh))
   if (fully_inflexible) l[1 + ix] <- 0
 
-  settings <- osqp::osqpSettings(eps_abs = precision, eps_rel = precision, verbose = FALSE, max_iter = 20000)
-  res <- osqp::osqp(P = P, q = qvec, A = A, l = l, u = ub, pars = settings)@Solve()
+  model <- osqp::osqp(P = P, q = qvec, A = A, l = l, u = ub, pars = settings)
+  if (res2$info$status %in% c("solved", "solved inaccurate")) {
+    try(model@WarmStart(x = c(x1, pmin(pmax(res2$x[1:n], 0), q_ub), res2$x[n + 1:n])), silent = TRUE)
+  }
+  res <- model@Solve()
   status <- res$info$status
+  t_joint <- proc.time()[["elapsed"]] - t_start - t_flex - t_ev
 
   if (!(status %in% c("solved", "solved inaccurate"))) {
     warning("get_flex2: EV problem not solved (", status, "); using get_flex() plus charging on arrival")
@@ -356,7 +402,9 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
   demand$ev_charge <- q_opt
   demand$ev_soc <- res$x[ie]
   demand$load_total <- demand$load_opt + q_opt
-  demand %>% dplyr::select(-hour, -f, -phi_t)
+  out <- demand %>% dplyr::select(-hour, -f, -phi_t)
+  attr(out, "timing") <- c(flex = t_flex, ev = t_ev, joint = t_joint, decomposed = 0)
+  out
 }
 
 
