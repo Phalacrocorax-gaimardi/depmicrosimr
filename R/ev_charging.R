@@ -471,8 +471,9 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' no behavioural penalty. EV owners on a flat tariff charge on arrival. Each household's total import
 #' is limited by the \code{mic} parameter, and the non-EV shift and EV charging are optimised jointly by \code{get_flex2()}.\cr
 #' \cr
-#' Only households on "tou", "tou_old" or "dynamic" plans respond. Flat-tariff load is fixed, so if
-#' that load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
+#' Only households on "tou" or "dynamic" plans respond. Households on "flat" and on the legacy "tou_old" plan (night saver on a
+#' meter without smart-meter response, not yet rolled out) are treated as non-responsive: their load is fixed and any EV charges on
+#' arrival. If their fixed load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
 #' residual violation is reported in \code{diagnostics}.
 #'
 #' @param year integer year (the horizon is the one year used by \code{get_profile()})
@@ -559,7 +560,8 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
       dplyr::arrange(datetime)
     data.frame(datetime = df$datetime, price = df$price, lp = df[[profile]])
   }
-  key <- paste(agents$tariff_plan, tolower(agents$natural_profile), sep = "|")
+  plan_eff <- ifelse(agents$tariff_plan == "tou_old", "flat", agents$tariff_plan)   # tou_old: no price response
+  key <- paste(plan_eff, tolower(agents$natural_profile), sep = "|")
   bases <- lapply(unique(key), function(k) {
     parts <- strsplit(k, "|", fixed = TRUE)[[1]]
     base_demand(parts[1], parts[2])
@@ -589,7 +591,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
   }
   load_ref <- function(i) load_nat(i) + if (is_ev[i]) ev_asap[[i]] else 0   # no price response
 
-  responsive <- agents$tariff_plan != "flat"
+  responsive <- plan_eff != "flat"
   natural <- Reduce(`+`, lapply(seq_len(n), load_ref))
   fixed   <- Reduce(`+`, c(list(rep(0, T_h)), lapply(which(!responsive), load_ref)))
   if (max(fixed) > cap)

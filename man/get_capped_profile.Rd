@@ -99,8 +99,9 @@ flexible while the vehicle is at home (see \code{ev_charge_optimal()}), with no 
 no behavioural penalty. EV owners on a flat tariff charge on arrival. Each household's total import
 is limited by the \code{mic} parameter, and the non-EV shift and EV charging are optimised jointly by \code{get_flex2()}.\cr
 \cr
-Only households on "tou", "tou_old" or "dynamic" plans respond. Flat-tariff load is fixed, so if
-that load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
+Only households on "tou" or "dynamic" plans respond. Households on "flat" and on the legacy "tou_old" plan (night saver on a
+meter without smart-meter response, not yet rolled out) are treated as non-responsive: their load is fixed and any EV charges on
+arrival. If their fixed load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
 residual violation is reported in \code{diagnostics}.
 }
 \examples{
