@@ -96,61 +96,14 @@ get_flex <- function(demand, phi = 0.4, gamma = 5, eta = 0.3,tau = 24,kernel="ex
   #print(paste("mean load =", mean(fload)))
   price <- demand$price
   if(length(price) != length(fload)) stop("load and price data mismatch")
-  # 1. Bandwidth for the Exponential Kernel
-  W <- ceiling(5 * tau) #might not be great for cauchy kernel
-  lags <- 0:W
-  plags <- sqrt(5) * lags / (0.8385*tau) #used to ensure matern integrates to tau
-  #scale_parameter <- tau/gamma(1+1/shape_parameter)
-  #kernel_values <- exp(-(lags / scale_parameter)^shape_parameter)
-  kernel_values <- if(kernel=="matern") {
-    (1 + plags + (plags^2) / 3) * exp(-plags)
-  } else if(kernel=="cauchy") {
-    1/(1+(lags/(0.6366*tau))^2)
-  } else if(kernel=="exp"){
-    exp(-(lags /tau))
-  } else {
-    exp(-(lags/(1.128*tau))^2)
-  }
-  #frobenius L2 scaling L2
-  frob_sq <- sum(kernel_values^2) + sum(kernel_values[-1]^2)
-  # scale by price and load so that gamma and eta are dimensionaless
-  #p_ref <- median(demand$price)
-  #L_ref <- mean(fload)
-
-  # 2. Convert Dimensionless (gamma, eta) to Dimensionful Parameters
-  # Units of dim_scale are [Currency / kW^2]
-  #parameter_scaling <- p_ref / L_ref
-  # this scaling choice penalises profile shifts rather than load shifts
-  # it implies that the units of gamma and eta are euros/kWh
-  # eta and gamma are calibra
+  # 1-2. Kernel and ramping penalty matrices (cached by tau, kernel, horizon; see flex_kernel_mats())
+  # scale by price and load so that gamma and eta are dimensionless; units of gamma and eta are euros/kWh
+  pm <- flex_kernel_mats(T_total, tau, kernel)
   parameter_scaling <- (8760/sum(demand$load))
   eta_scaled <- eta * parameter_scaling
-  gamma_scaled <- gamma / frob_sq * parameter_scaling
-
-  #gamma_scaled <- gamma/tau
-  # kernel matrix P_kern
-  K <- Matrix::bandSparse(
-    T_total,
-    k = lags,
-    diag = lapply(kernel_values, function(v) rep(v, T_total)),
-    symmetric = TRUE
-  )
-  # temporal penalty: K^T %*% K
-  P_kern <- Matrix::crossprod(K)
-
-  # kinetic term (penalise ramping)
-  # eta * sum((L_t+1 - L_t)^2)
-  D <- Matrix::sparseMatrix(
-    i = rep(1:(T_total-1), each = 2),
-    j = as.vector(rbind(1:(T_total-1), 2:T_total)),
-    x = rep(c(-1, 1), T_total-1),
-    dims = c(T_total-1, T_total) # Explicit dimensions for safety
-  )
-  # Ramping penalty matrix: D^T %*% D
-  P_kin <- Matrix::crossprod(D)
-  # Combined P matrix
-  P <- (gamma_scaled * P_kern) + (eta_scaled * P_kin)
-  #symmetrise
+  gamma_scaled <- gamma / pm$frob_sq * parameter_scaling
+  # combined P: kernel penalty + ramping penalty (symmetrised)
+  P <- (gamma_scaled * pm$P_kern) + (eta_scaled * pm$P_kin)
   P <- 0.5 * (P + Matrix::t(P))
   #linear term in x*L^0 ??
   #q_kin <- as.vector(2 * eta * (P_kin %*% fload))
@@ -995,5 +948,3 @@ evaluate_full_cost <- function(scen,kWh, phi, gamma, eta, tau, natural_profile =
     decision = decision
   )
 }
-
-

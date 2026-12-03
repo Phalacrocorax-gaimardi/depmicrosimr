@@ -60,7 +60,7 @@ away. The battery returns to its starting charge \eqn{e_0} at the end of every b
 the annual EV energy is exactly \code{ev$kwh}. The small term \eqn{\epsilon} (\code{eps_rel} times the mean
 absolute price divided by the charger power) is a numerical regularisation, not a behavioural cost. It makes
 the response unique and continuous in the prices, which matters when the prices include the D_max
-multiplier in \code{get_capped_profiles()}.
+multiplier in \code{get_capped_profile()}.
 }
 \details{
 If \code{ev} is \code{NULL} the call is passed straight to \code{get_flex()}. If the EV problem is infeasible
