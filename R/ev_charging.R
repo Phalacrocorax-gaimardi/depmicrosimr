@@ -181,8 +181,17 @@ ev_household_profile <- function(df, ev = NULL, flat = FALSE, phi, gamma, eta, t
 # get_flex2: household load-shifting with a fully flexible EV in one QP
 # Licensed under the Apache License, Version 2.0
 
-# internal: penalty matrix for the non-EV shift x (identical to the one built in get_flex())
-flex_penalty_matrix <- function(T_total, load_total, gamma, eta, tau, kernel) {
+# internal: kernel and ramping penalty matrices for the non-EV shift x. They depend only on (T_total, tau,
+# kernel), not on gamma, eta, load or prices, so the last few are kept in a small cache (the build costs
+# several seconds per call at T = 8760). Cache size: options(depmicrosimr.flex_cache_size = 3).
+#' @noRd
+.flex_cache <- new.env(parent = emptyenv())
+
+#' @noRd
+flex_kernel_mats <- function(T_total, tau, kernel) {
+  key <- paste(T_total, format(tau, digits = 15), kernel)
+  hit <- .flex_cache[[key]]
+  if (!is.null(hit)) return(hit)
   W <- ceiling(5 * tau)
   lags <- 0:W
   plags <- sqrt(5) * lags / (0.8385 * tau)
@@ -196,18 +205,34 @@ flex_penalty_matrix <- function(T_total, load_total, gamma, eta, tau, kernel) {
     exp(-(lags / (1.128 * tau))^2)
   }
   frob_sq <- sum(kernel_values^2) + sum(kernel_values[-1]^2)
-  parameter_scaling <- 8760 / load_total
-  eta_scaled <- eta * parameter_scaling
-  gamma_scaled <- gamma / frob_sq * parameter_scaling
   K <- Matrix::bandSparse(T_total, k = lags,
                           diag = lapply(kernel_values, function(v) rep(v, T_total)),
                           symmetric = TRUE)
-  P_kern <- Matrix::crossprod(K)
   Dm <- Matrix::sparseMatrix(i = rep(1:(T_total - 1), each = 2),
                              j = as.vector(rbind(1:(T_total - 1), 2:T_total)),
                              x = rep(c(-1, 1), T_total - 1),
                              dims = c(T_total - 1, T_total))
-  P <- gamma_scaled * P_kern + eta_scaled * Matrix::crossprod(Dm)
+  out <- list(P_kern = Matrix::crossprod(K), P_kin = Matrix::crossprod(Dm), frob_sq = frob_sq)
+  max_keep <- getOption("depmicrosimr.flex_cache_size", 3)
+  keys <- .flex_cache$.keys
+  if (is.null(keys)) keys <- character(0)
+  while (length(keys) >= max_keep && length(keys) > 0) {
+    rm(list = keys[1], envir = .flex_cache)
+    keys <- keys[-1]
+  }
+  if (max_keep > 0) {
+    assign(key, out, envir = .flex_cache)
+    .flex_cache$.keys <- c(keys, key)
+  }
+  out
+}
+
+# internal: penalty matrix for the non-EV shift x (identical to the one built in get_flex())
+#' @noRd
+flex_penalty_matrix <- function(T_total, load_total, gamma, eta, tau, kernel) {
+  pm <- flex_kernel_mats(T_total, tau, kernel)
+  parameter_scaling <- 8760 / load_total
+  P <- (gamma / pm$frob_sq * parameter_scaling) * pm$P_kern + (eta * parameter_scaling) * pm$P_kin
   0.5 * (P + Matrix::t(P))
 }
 
@@ -407,12 +432,11 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
   out
 }
 
-
-
+##############################
 # Aggregate residential capacity constraint (D_max) for depmicrosimr
 #############
 
-#' get_capped_profiles
+#' get_capped_profile
 #'
 #' Hourly aggregate residential load when the sum over all simulated households is constrained by
 #' a local-network capacity \eqn{D_{max}} (an aggregate constraint on residential load).\cr
@@ -444,8 +468,10 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #'   Optional EV columns: ev (logical), ev_kwh (annual grid energy for the vehicle), ev_charger_kw,
 #'   ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (efficiency, default 0.9)
 #' @param prices_scen price scenario from \code{set_prices()}
-#' @param d_max_per_hh network capacity per simulated household (kW). The aggregate cap is
-#'   \code{d_max_per_hh * nrow(agents)}, so results do not depend on the sample size.
+#' @param d_max the aggregate residential demand capacity \eqn{D_{max}} in MW, for the whole system (for example 3500 for 3.5 GW).
+#' @param n_households number of households the sample \code{agents} represents (default 2.3 million). The cap applied to the simulated
+#'   sample is \code{d_max * 1000 * nrow(agents) / n_households} kW, so results do not depend on the sample size. The returned
+#'   \code{profile} is in sample kW; multiply by \code{diagnostics$scale / 1000} for national MW.
 #' @param n_iter maximum number of dual iterations
 #' @param step (method "dual" only) initial dual step size (dimensionless, relative to the mean absolute price). The step at iteration k is \code{step/sqrt(k)}.
 #' @param tol relative tolerance on the capacity violation
@@ -482,19 +508,20 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #'                     eta = 0.3, tau = 48, natural_profile = "LP1", has_ev = rep(c(TRUE, FALSE), 25),
 #'                     ev_kwh = 2500, ev_charger_kw = 7, ev_battery_kwh = 60, ev_arr = 18, ev_dep = 7,
 #'                     ev_wkend_home = FALSE)
-#' #res <- get_capped_profiles(2026, agents, prices_scen, d_max_per_hh = 1.5, use_parallel = FALSE, quiet = FALSE)
-get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
+#' #res <- get_capped_profile(2026, agents, prices_scen, d_max = 3500, n_households = 2.3e6, use_parallel = FALSE, quiet = FALSE)
+get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 2.3e6,
                                 n_iter = 40, step = 0.5, tol = 1e-3, mu_start = NULL,
                                 ev_e0_frac = 0.8, ev_eps_rel = 0.02, method = "joint", price_noise = 1e-3, use_parallel = TRUE,
                                 n_cores = max(1, parallel::detectCores() - 1),
                                 quiet = TRUE) {
 
-  stopifnot(length(d_max_per_hh) == 1, d_max_per_hh > 0, method %in% c("joint", "dual"))
+  stopifnot(length(d_max) == 1, d_max > 0, length(n_households) == 1, n_households > 0, method %in% c("joint", "dual"))
   agents <- as.data.frame(agents)
   n <- nrow(agents)
   stopifnot(n > 0, all(c("kWh", "tariff_plan", "phi", "gamma", "eta", "tau", "natural_profile") %in% names(agents)))
   stopifnot(all(agents$tariff_plan %in% c("flat", "tou", "tou_old", "dynamic")))
-  cap <- d_max_per_hh * n
+  scale <- n_households / n                  # national households per simulated household
+  cap <- d_max * 1000 / scale                # aggregate cap on the simulated sample, kW
   P_max <- sD %>% dplyr::filter(parameter == "mic") %>% dplyr::pull(value)
 
   # --- EV attributes ---------------------------------------------------------------------------
@@ -556,7 +583,7 @@ get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
     D <- natural
     return(list(profile = tibble::tibble(datetime = datetime, natural = natural, unconstrained = D,
                                          capped = D, cap = cap, mu = 0),
-                diagnostics = list(iterations = 0, max_violation = max(0, max(D / cap - 1)),
+                diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, max_violation = max(0, max(D / cap - 1)),
                                    binding_hours = 0, responsive_share = 0)))
   }
 
@@ -703,7 +730,7 @@ get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
       warning(sprintf("get_capped_profiles: %.1f kWh of EV charging could not be served within the cap", unserved))
     return(list(profile = tibble::tibble(datetime = datetime, natural = natural,
                                          unconstrained = D_unc, capped = D, cap = cap, mu = mu),
-                diagnostics = list(iterations = 0, converged = converged, returned = "joint", method = "joint",
+                diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, converged = converged, returned = "joint", method = "joint",
                                    max_violation = max(viol), binding_hours = sum(viol > -tol),
                                    peak_unconstrained = max(D_unc), peak_capped = max(D), cap = cap,
                                    unserved_kwh = unserved, responsive_share = Nr / n, ev_share = mean(is_ev))))
@@ -743,7 +770,7 @@ get_capped_profiles <- function(year, agents, prices_scen, d_max_per_hh,
 
   list(profile = tibble::tibble(datetime = datetime, natural = natural,
                                 unconstrained = D_unc, capped = D, cap = cap, mu = mu),
-       diagnostics = list(iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
+       diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
                           binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = max(D_unc),
                           peak_capped = max(D), cap = cap,
                           responsive_share = length(resp_idx) / n, ev_share = mean(is_ev)))

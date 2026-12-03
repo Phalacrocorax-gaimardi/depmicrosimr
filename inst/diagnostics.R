@@ -720,6 +720,65 @@ initialise_agents(sD,2019,prices_scen,social_network,0.4,0.5)
 agents_in %>% ggplot(aes(gamma)) + geom_histogram()
 
 
+#######################
+# EVs
+#######################
 
 
+abm <- readRDS("~/Policy/CAMG/Dynamic Pricing/ABM_outputs/edsc_scenario_hindsight_ev.RData")
 
+d <- abm[[1]] %>%
+  mutate(plan = if_else(tariff_plan %in% c("tou", "tou_old"), "tou", tariff_plan))
+
+# --- per-run, per-date series -------------------------------------------------
+# 1. tariff plan shares, all households
+plans <- d %>%
+  count(simulation, date, plan) %>%
+  complete(simulation, date, plan, fill = list(n = 0)) %>%
+  group_by(simulation, date) %>% mutate(value = n / sum(n)) %>% ungroup() %>%
+  transmute(simulation, date, panel = "Tariff plan shares (all households)", series = plan, value)
+
+# 2. EV uptake: share of households and share of car owners
+ev <- d %>%
+  group_by(simulation, date) %>%
+  summarise(`EV share of households` = mean(has_ev, na.rm = TRUE),
+            `EV share of car owners` = mean(has_ev[has_car], na.rm = TRUE),
+            .groups = "drop") %>%
+  pivot_longer(-c(simulation, date), names_to = "series", values_to = "value") %>%
+  mutate(panel = "EV uptake")
+
+# 3. tariff mix among EV households only
+ev_plans <- d %>% filter(has_ev) %>%
+  count(simulation, date, plan) %>%
+  complete(simulation, date, plan, fill = list(n = 0)) %>%
+  group_by(simulation, date) %>% mutate(value = n / sum(n)) %>% ungroup() %>%
+  transmute(simulation, date, panel = "Tariff plan shares (EV households)", series = plan, value)
+
+n_hh_national <- 2.3e6   # households; change over time if you want growth
+evkwh <- d %>%
+  group_by(simulation, date) %>%
+  summarise(value = sum(ev_kwh, na.rm = TRUE) / n() * n_hh_national / 1e9,  # TWh/yr
+            .groups = "drop") %>%
+  mutate(panel = "Annual EV energy (TWh, national)", series = "EV energy")
+all <- bind_rows(plans, ev, ev_plans, evkwh)
+
+# shares in percent, energy in TWh; units go in the panel titles
+all <- all %>%
+  mutate(value = if_else(panel == "Annual EV energy (TWh, national)", value, 100 * value),
+         panel = case_when(
+           panel == "EV uptake" ~ "EV uptake (%)",
+           panel == "Tariff plan shares (all households)" ~ "Tariff plan shares, all households (%)",
+           panel == "Tariff plan shares (EV households)" ~ "Tariff plan shares, EV households (%)",
+           TRUE ~ panel))
+
+summ <- all %>%
+  group_by(panel, series, date) %>%
+  summarise(mean = mean(value), lo = min(value), hi = max(value), .groups = "drop")
+
+ggplot(summ, aes(date, mean, colour = series, fill = series)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2, colour = NA) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~panel, scales = "free_y", ncol = 2) +
+  labs(x = NULL, y = NULL, colour = NULL, fill = NULL,
+       title = "ABM, esdc scenario: mean and range over 16 runs") +
+  theme_minimal() + theme(legend.position = "bottom")
