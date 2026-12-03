@@ -176,6 +176,11 @@ ev_household_profile <- function(df, ev = NULL, flat = FALSE, phi, gamma, eta, t
   df
 }
 
+
+
+# get_flex2: household load-shifting with a fully flexible EV in one QP
+# Licensed under the Apache License, Version 2.0
+
 # internal: kernel and ramping penalty matrices for the non-EV shift x.
 # P_kern = K'K, where K is the banded Toeplitz kernel matrix (bandwidth W = ceiling(5 tau)). Away from the ends
 # K'K is Toeplitz with entries r(d) = sum_m g(m) g(m + d) (the kernel autocorrelation), and only the two W x W corner
@@ -550,7 +555,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
       dplyr::filter(tariff_plan == plan)
     df <- df %>%
       dplyr::filter(datetime >= lubridate::date_decimal(year),
-                    datetime <= lubridate::date_decimal(year + 1)) %>%
+                    datetime < lubridate::date_decimal(year + 1)) %>%
       dplyr::arrange(datetime)
     data.frame(datetime = df$datetime, price = df$price, lp = df[[profile]])
   }
@@ -561,7 +566,12 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
   })
   names(bases) <- unique(key)
   T_h <- nrow(bases[[1]])
-  stopifnot(all(vapply(bases, nrow, integer(1)) == T_h), T_h > 0)
+  nr <- vapply(bases, nrow, integer(1))
+  if (any(nr == 0) || length(unique(nr)) > 1)
+    stop("get_capped_profile: the hourly price/profile data for ", year, " do not have the same number of rows for every (tariff_plan|profile) pair: ",
+         paste(names(nr), nr, sep = " = ", collapse = "; "),
+         ". Check that prices_scen covers the whole year for every tariff plan and profile used by agents.")
+  stopifnot(T_h > 0)
   datetime <- bases[[1]]$datetime
   block <- ev_blocks(T_h)
 
