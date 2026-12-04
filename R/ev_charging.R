@@ -476,15 +476,17 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' arrival. If their fixed load alone exceeds \eqn{D_{max}} the constraint cannot be met; a warning is given and the
 #' residual violation is reported in \code{diagnostics}.
 #'
-#' @param year integer year (the horizon is the one year used by \code{get_profile()})
-#' @param agents dataframe with columns kWh, tariff_plan, phi, gamma, eta, tau, natural_profile.
+#' @param year integer year. It sets the price and load-profile horizon and, if \code{agents} has a \code{date} column (ABM output),
+#'   selects the rows of that year (the bi-monthly snapshots of that year are treated as an average).
+#' @param agents dataframe with columns kWh, tariff_plan, phi, gamma, eta, tau, natural_profile. ABM output for one simulation
+#'   (with \code{date} and \code{serial} columns) can be passed whole: the rows of \code{year} are selected.
 #'   Optional EV columns: ev (logical), ev_kwh (annual grid energy for the vehicle), ev_charger_kw,
 #'   ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (efficiency, default 0.9)
 #' @param prices_scen price scenario from \code{set_prices()}
 #' @param d_max the aggregate residential demand capacity \eqn{D_{max}} in MW, for the whole system (for example 3500 for 3.5 GW).
-#' @param n_households number of households the sample \code{agents} represents (default 2.3 million). The cap applied to the simulated
-#'   sample is \code{d_max * 1000 * nrow(agents) / n_households} kW, so results do not depend on the sample size. The returned
-#'   \code{profile} is in sample kW; multiply by \code{diagnostics$scale / 1000} for national MW.
+#' @param n_households number of households the sample \code{agents} represents (default 2.3 million). The sample is scaled up by
+#'   \code{n_households / nrow(agents)}, so the results are national values and do not depend on the sample size. \code{agents} must be
+#'   one snapshot: one row per household (one simulation, one date of the ABM output).
 #' @param n_iter maximum number of dual iterations
 #' @param step (method "dual" only) initial dual step size (dimensionless, relative to the mean absolute price). The step at iteration k is \code{step/sqrt(k)}.
 #' @param tol relative tolerance on the capacity violation
@@ -507,9 +509,9 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' @param n_cores number of cores
 #' @param quiet if FALSE print the iteration history
 #'
-#' @returns a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in kW,
-#'   cap and multiplier mu; "natural" has no price response and EVs charging on arrival), and
-#'   \code{diagnostics}. The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
+#' @returns a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in national MW,
+#'   cap in MW (= \code{d_max}) and multiplier mu in euro/kWh; "natural" has no price response and EVs charging on arrival), and
+#'   \code{diagnostics} (peaks and cap in MW, \code{unserved_mwh} in national MWh, and \code{scale} = \code{n_households / nrow(agents)}). The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
 #'   iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;
 #'   \code{diagnostics$returned} says which. A warning is given if the cap is not met.
 #' @export
@@ -523,18 +525,34 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #'                     ev_wkend_home = FALSE)
 #' #res <- get_capped_profile(2026, agents, prices_scen, d_max = 3500, n_households = 2.3e6, use_parallel = FALSE, quiet = FALSE)
 get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 2.3e6,
-                                n_iter = 40, step = 0.5, tol = 1e-3, mu_start = NULL,
-                                ev_e0_frac = 0.8, ev_eps_rel = 0.02, method = "joint", price_noise = 1e-3, use_parallel = TRUE,
-                                n_cores = max(1, parallel::detectCores() - 1),
-                                quiet = TRUE) {
+                               n_iter = 40, step = 0.5, tol = 1e-3, mu_start = NULL,
+                               ev_e0_frac = 0.8, ev_eps_rel = 0.02, method = "joint", price_noise = 1e-3, use_parallel = TRUE,
+                               n_cores = max(1, parallel::detectCores() - 1),
+                               quiet = TRUE) {
 
   stopifnot(length(d_max) == 1, d_max > 0, length(n_households) == 1, n_households > 0, method %in% c("joint", "dual"))
   agents <- as.data.frame(agents)
+  # ABM output: use only the rows of the requested year (all bi-monthly snapshots of that year, treated as an average)
+  if ("date" %in% names(agents)) {
+    agents <- agents[!is.na(agents$date) & lubridate::year(agents$date) == year, , drop = FALSE]
+    if (nrow(agents) == 0) stop("get_capped_profile: agents has no rows in ", year)
+  }
+  if ("simulation" %in% names(agents) && length(unique(agents$simulation)) > 1)
+    stop("get_capped_profile: agents contains ", length(unique(agents$simulation)),
+         " simulations; pass one, e.g. dplyr::filter(abm[[1]], simulation == 1)")
   n <- nrow(agents)
   stopifnot(n > 0, all(c("kWh", "tariff_plan", "phi", "gamma", "eta", "tau", "natural_profile") %in% names(agents)))
+  if ("serial" %in% names(agents) && anyDuplicated(agents$serial) > 0) {
+    reps <- n / length(unique(agents$serial))
+    if (reps > 6.5)
+      stop("get_capped_profile: agents has ", n, " rows for ", length(unique(agents$serial)), " households (", round(reps, 1),
+           " rows each). Pass one year at most, e.g. dplyr::filter(abm[[1]], simulation == 1, lubridate::year(date) == 2040).")
+    warning("get_capped_profile: agents has ", round(reps, 1), " rows per household (several dates); treated as an average over those snapshots.")
+  }
   stopifnot(all(agents$tariff_plan %in% c("flat", "tou", "tou_old", "dynamic")))
   scale <- n_households / n                  # national households per simulated household
-  cap <- d_max * 1000 / scale                # aggregate cap on the simulated sample, kW
+  cap <- d_max * 1000 / scale                # aggregate cap on the simulated sample, kW (internal units: sample kW)
+  to_mw <- function(x) x * scale / 1000      # sample kW -> national MW (used only for the returned values)
   P_max <- sD %>% dplyr::filter(parameter == "mic") %>% dplyr::pull(value)
 
   # --- EV attributes ---------------------------------------------------------------------------
@@ -600,8 +618,8 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
   resp_idx <- which(responsive)
   if (length(resp_idx) == 0) {
     D <- natural
-    return(list(profile = tibble::tibble(datetime = datetime, natural = natural, unconstrained = D,
-                                         capped = D, cap = cap, mu = 0),
+    return(list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural), unconstrained = to_mw(D),
+                                         capped = to_mw(D), cap = d_max, mu = 0),
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, max_violation = max(0, max(D / cap - 1)),
                                    binding_hours = 0, responsive_share = 0)))
   }
@@ -744,15 +762,15 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
     converged <- max(viol) <= tol
     if (!converged)
       warning(sprintf("get_capped_profile: cap not met (max violation %.3f): the load of flat-tariff households and the non-EV load of responsive households alone%s",
-                      max(viol), if (unserved > 0) sprintf(", and %.1f kWh of EV energy could not be delivered", unserved) else " exceeds the cap in some hours"))
+                      max(viol), if (unserved > 0) sprintf(", and %.1f MWh of EV energy could not be delivered", to_mw(unserved)) else " exceeds the cap in some hours"))
     if (unserved > 1e-6)
-      warning(sprintf("get_capped_profile: %.1f kWh of EV charging could not be served within the cap", unserved))
-    return(list(profile = tibble::tibble(datetime = datetime, natural = natural,
-                                         unconstrained = D_unc, capped = D, cap = cap, mu = mu),
+      warning(sprintf("get_capped_profile: %.1f MWh (national) of EV charging could not be served within the cap", to_mw(unserved)))
+    return(list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural),
+                                         unconstrained = to_mw(D_unc), capped = to_mw(D), cap = d_max, mu = mu),
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, converged = converged, returned = "joint", method = "joint",
                                    max_violation = max(viol), binding_hours = sum(viol > -tol),
-                                   peak_unconstrained = max(D_unc), peak_capped = max(D), cap = cap,
-                                   unserved_kwh = unserved, responsive_share = Nr / n, ev_share = mean(is_ev))))
+                                   peak_unconstrained = to_mw(max(D_unc)), peak_capped = to_mw(max(D)), cap = d_max,
+                                   unserved_mwh = to_mw(unserved), responsive_share = Nr / n, ev_share = mean(is_ev))))
   }
 
   mu <- if (is.null(mu_start)) rep(0, T_h) else mu_start
@@ -787,11 +805,11 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
     warning(sprintf("get_capped_profile: cap not met after %d iterations (max violation %.3f, returned '%s'); try more iterations, a larger ev_eps_rel, or a lower step",
                     k, max(D / cap - 1), returned))
 
-  list(profile = tibble::tibble(datetime = datetime, natural = natural,
-                                unconstrained = D_unc, capped = D, cap = cap, mu = mu),
+  list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural),
+                                unconstrained = to_mw(D_unc), capped = to_mw(D), cap = d_max, mu = mu),
        diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
-                          binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = max(D_unc),
-                          peak_capped = max(D), cap = cap,
+                          binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = to_mw(max(D_unc)),
+                          peak_capped = to_mw(max(D)), cap = d_max,
                           responsive_share = length(resp_idx) / n, ev_share = mean(is_ev)))
 }
 

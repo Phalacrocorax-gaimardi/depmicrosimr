@@ -24,9 +24,11 @@ get_capped_profile(
 )
 }
 \arguments{
-\item{year}{integer year (the horizon is the one year used by \code{get_profile()})}
+\item{year}{integer year. It sets the price and load-profile horizon and, if \code{agents} has a \code{date} column (ABM output),
+selects the rows of that year (the bi-monthly snapshots of that year are treated as an average).}
 
-\item{agents}{dataframe with columns kWh, tariff_plan, phi, gamma, eta, tau, natural_profile.
+\item{agents}{dataframe with columns kWh, tariff_plan, phi, gamma, eta, tau, natural_profile. ABM output for one simulation
+(with \code{date} and \code{serial} columns) can be passed whole: the rows of \code{year} are selected.
 Optional EV columns: ev (logical), ev_kwh (annual grid energy for the vehicle), ev_charger_kw,
 ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (efficiency, default 0.9)}
 
@@ -34,9 +36,9 @@ ev_battery_kwh, ev_arr, ev_dep (hours of day), ev_wkend_home (logical), ev_eta (
 
 \item{d_max}{the aggregate residential demand capacity \eqn{D_{max}} in MW, for the whole system (for example 3500 for 3.5 GW).}
 
-\item{n_households}{number of households the sample \code{agents} represents (default 2.3 million). The cap applied to the simulated
-sample is \code{d_max * 1000 * nrow(agents) / n_households} kW, so results do not depend on the sample size. The returned
-\code{profile} is in sample kW; multiply by \code{diagnostics$scale / 1000} for national MW.}
+\item{n_households}{number of households the sample \code{agents} represents (default 2.3 million). The sample is scaled up by
+\code{n_households / nrow(agents)}, so the results are national values and do not depend on the sample size. \code{agents} must be
+one snapshot: one row per household (one simulation, one date of the ABM output).}
 
 \item{n_iter}{maximum number of dual iterations}
 
@@ -71,9 +73,9 @@ in \code{diagnostics}. If the non-EV load alone exceeds the cap in some hours th
 \item{quiet}{if FALSE print the iteration history}
 }
 \value{
-a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in kW,
-cap and multiplier mu; "natural" has no price response and EVs charging on arrival), and
-\code{diagnostics}. The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
+a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in national MW,
+cap in MW (= \code{d_max}) and multiplier mu in euro/kWh; "natural" has no price response and EVs charging on arrival), and
+\code{diagnostics} (peaks and cap in MW, \code{unserved_mwh} in national MWh, and \code{scale} = \code{n_households / nrow(agents)}). The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
 iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;
 \code{diagnostics$returned} says which. A warning is given if the cap is not met.
 }
