@@ -565,6 +565,10 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
     if (!("ev_eta" %in% names(agents))) agents$ev_eta <- 0.9
   }
 
+  # share of households with an EV (ev_share) and of car-owning households with an EV (ev_fleet_share)
+  has_car <- if ("has_car" %in% names(agents)) !is.na(agents$has_car) & agents$has_car else rep(NA, n)
+  ev_fleet_share <- if (any(has_car, na.rm = TRUE)) mean(is_ev[which(has_car)]) else NA_real_
+
   # --- base (kWh = 1) hourly demand for each distinct (plan, profile), built once ---------------
   base_demand <- function(plan, natural_profile) {
     profile <- tolower(natural_profile)
@@ -627,7 +631,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
     return(list(profile = tibble::tibble(datetime = datetime, price = ref_price, hmm_state = ref_state, natural = to_mw(natural), unconstrained = to_mw(D),
                                          capped = to_mw(D), cap = d_max, mu = 0),
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, max_violation = max(0, max(D / cap - 1)),
-                                   binding_hours = 0, responsive_share = 0)))
+                                   binding_hours = 0, responsive_share = 0, ev_share = mean(is_ev), ev_fleet_share = ev_fleet_share)))
   }
 
   p_ref <- mean(abs(unlist(lapply(unique(key[resp_idx]), function(k) bases[[k]]$price))))
@@ -743,7 +747,12 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
           warning("get_capped_profile: LP not solved to optimality (", res$status_message, ")")
         x <- res$primal_solution
         Q <- matrix(x[seq_len(nq)], m, Lb, byrow = TRUE)
-        mu_b <- if (!is.null(Ccap) && !is.null(res$dual_solution)) abs(res$dual_solution[seq_len(Lb)]) else rep(0, Lb)
+        # multiplier of the cap: dual of the coupling rows (the first Lb rows). highs_solve() returns the row duals in
+        # solver_msg$row_dual (there is no top-level dual_solution field).
+        rd <- res$solver_msg$row_dual
+        if (is.null(rd)) rd <- res$dual_solution
+        if (!is.null(Ccap) && is.null(rd)) warning("get_capped_profile: the LP solver returned no dual values; mu is set to 0")
+        mu_b <- if (!is.null(Ccap) && !is.null(rd)) abs(rd[seq_len(Lb)]) else rep(0, Lb)
         list(q = colSums(Q), unserved = sum(x[2 * nq + seq_len(m)]), mu = mu_b)
       }
 
@@ -776,7 +785,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, converged = converged, returned = "joint", method = "joint",
                                    max_violation = max(viol), binding_hours = sum(viol > -tol),
                                    peak_unconstrained = to_mw(max(D_unc)), peak_capped = to_mw(max(D)), cap = d_max,
-                                   unserved_mwh = to_mw(unserved), responsive_share = Nr / n, ev_share = mean(is_ev))))
+                                   unserved_mwh = to_mw(unserved), responsive_share = Nr / n, ev_share = mean(is_ev), ev_fleet_share = ev_fleet_share)))
   }
 
   mu <- if (is.null(mu_start)) rep(0, T_h) else mu_start
@@ -816,7 +825,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
        diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
                           binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = to_mw(max(D_unc)),
                           peak_capped = to_mw(max(D)), cap = d_max,
-                          responsive_share = length(resp_idx) / n, ev_share = mean(is_ev)))
+                          responsive_share = length(resp_idx) / n, ev_share = mean(is_ev), ev_fleet_share = ev_fleet_share))
 }
 
 
