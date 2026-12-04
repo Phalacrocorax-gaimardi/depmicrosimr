@@ -73,7 +73,7 @@ in \code{diagnostics}. If the non-EV load alone exceeds the cap in some hours th
 \item{quiet}{if FALSE print the iteration history}
 }
 \value{
-a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in national MW,
+a list with \code{profile} (datetime, dynamic-tariff price in euro/kWh, \code{hmm_state} of the wholesale price (1 = lowest), natural, unconstrained, capped aggregate load in national MW,
 cap in MW (= \code{d_max}) and multiplier mu in euro/kWh; "natural" has no price response and EVs charging on arrival), and
 \code{diagnostics} (peaks and cap in MW, \code{unserved_mwh} in national MWh, and \code{scale} = \code{n_households / nrow(agents)}). The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
 iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;

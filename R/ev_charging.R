@@ -509,7 +509,7 @@ get_flex2 <- function(demand, ev = NULL, phi = 0.4, gamma = 5, eta = 0.3, tau = 
 #' @param n_cores number of cores
 #' @param quiet if FALSE print the iteration history
 #'
-#' @returns a list with \code{profile} (datetime, natural, unconstrained, capped aggregate load in national MW,
+#' @returns a list with \code{profile} (datetime, dynamic-tariff price in euro/kWh, \code{hmm_state} of the wholesale price (1 = lowest), natural, unconstrained, capped aggregate load in national MW,
 #'   cap in MW (= \code{d_max}) and multiplier mu in euro/kWh; "natural" has no price response and EVs charging on arrival), and
 #'   \code{diagnostics} (peaks and cap in MW, \code{unserved_mwh} in national MWh, and \code{scale} = \code{n_households / nrow(agents)}). The dual iteration with a non-smooth response can oscillate, so \code{capped} is the best of the last
 #'   iterate, the best iterate and the average of the second half of the iterates, whichever has the smallest violation;
@@ -594,6 +594,12 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
   stopifnot(T_h > 0)
   datetime <- bases[[1]]$datetime
   block <- ev_blocks(T_h)
+  # dynamic price and wholesale HMM price regime (1 = lowest prices) for the same hours, returned with the profile
+  ref <- prices_scen %>%
+    dplyr::filter(tariff_plan == "dynamic", datetime >= lubridate::date_decimal(year), datetime < lubridate::date_decimal(year + 1))
+  ref <- ref[match(datetime, ref$datetime), , drop = FALSE]
+  ref_price <- ref$price
+  ref_state <- if ("hmm_state" %in% names(ref)) ref$hmm_state else rep(NA_integer_, T_h)
 
   load_nat <- function(i) agents$kWh[i] * bases[[key[i]]]$lp
 
@@ -618,7 +624,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
   resp_idx <- which(responsive)
   if (length(resp_idx) == 0) {
     D <- natural
-    return(list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural), unconstrained = to_mw(D),
+    return(list(profile = tibble::tibble(datetime = datetime, price = ref_price, hmm_state = ref_state, natural = to_mw(natural), unconstrained = to_mw(D),
                                          capped = to_mw(D), cap = d_max, mu = 0),
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, max_violation = max(0, max(D / cap - 1)),
                                    binding_hours = 0, responsive_share = 0)))
@@ -765,7 +771,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
                       max(viol), if (unserved > 0) sprintf(", and %.1f MWh of EV energy could not be delivered", to_mw(unserved)) else " exceeds the cap in some hours"))
     if (unserved > 1e-6)
       warning(sprintf("get_capped_profile: %.1f MWh (national) of EV charging could not be served within the cap", to_mw(unserved)))
-    return(list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural),
+    return(list(profile = tibble::tibble(datetime = datetime, price = ref_price, hmm_state = ref_state, natural = to_mw(natural),
                                          unconstrained = to_mw(D_unc), capped = to_mw(D), cap = d_max, mu = mu),
                 diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = 0, converged = converged, returned = "joint", method = "joint",
                                    max_violation = max(viol), binding_hours = sum(viol > -tol),
@@ -805,7 +811,7 @@ get_capped_profile <- function(year, agents, prices_scen, d_max, n_households = 
     warning(sprintf("get_capped_profile: cap not met after %d iterations (max violation %.3f, returned '%s'); try more iterations, a larger ev_eps_rel, or a lower step",
                     k, max(D / cap - 1), returned))
 
-  list(profile = tibble::tibble(datetime = datetime, natural = to_mw(natural),
+  list(profile = tibble::tibble(datetime = datetime, price = ref_price, hmm_state = ref_state, natural = to_mw(natural),
                                 unconstrained = to_mw(D_unc), capped = to_mw(D), cap = d_max, mu = mu),
        diagnostics = list(scale = scale, n_households = n_households, d_max_mw = d_max, iterations = k, converged = converged, returned = returned, method = "dual", max_violation = max(D / cap - 1),
                           binding_hours = sum(D / cap - 1 > -tol), peak_unconstrained = to_mw(max(D_unc)),
